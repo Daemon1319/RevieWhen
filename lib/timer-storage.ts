@@ -1,4 +1,6 @@
 export const TIMER_STORAGE_KEY = "reviewhen-timer-v1";
+export const TIMER_SESSION_KEY = "reviewhen-timer-session-active";
+export const HEARTBEAT_STALE_MS = 90_000;
 export const MIN_SESSION_SEC = 30;
 export const POMODORO_WORK_SEC = 25 * 60;
 export const POMODORO_BREAK_SEC = 5 * 60;
@@ -19,6 +21,10 @@ export type PersistedTimer = {
   topicId: string;
   /** Absolute session wall-clock start (for DB) */
   sessionStartedAt: string | null;
+  /** ISO timestamp of last heartbeat while tab was alive (crash/force-quit fallback) */
+  lastActiveAt?: string | null;
+  /** Set when auto-paused because the browser/tab was exited */
+  pausedOnExit?: boolean;
 };
 
 export function loadPersistedTimer(): PersistedTimer | null {
@@ -45,14 +51,98 @@ export function savePersistedTimer(data: PersistedTimer | null) {
   }
 }
 
-export function computeElapsed(p: Pick<PersistedTimer, "accumulatedSec" | "segmentStartedAt" | "state">): number {
+export function markTimerSessionActive() {
+  if (typeof window === "undefined") return;
+  try {
+    sessionStorage.setItem(TIMER_SESSION_KEY, "1");
+  } catch {
+    // ignore
+  }
+}
+
+export function hasActiveTimerSession(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return sessionStorage.getItem(TIMER_SESSION_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function computeElapsed(
+  p: Pick<PersistedTimer, "accumulatedSec" | "segmentStartedAt" | "state">,
+  nowMs = Date.now(),
+): number {
   let total = p.accumulatedSec;
   if (p.state === "running" && p.segmentStartedAt) {
     total += Math.floor(
-      (Date.now() - new Date(p.segmentStartedAt).getTime()) / 1000,
+      (nowMs - new Date(p.segmentStartedAt).getTime()) / 1000,
     );
   }
   return Math.max(0, total);
+}
+
+/**
+ * Synchronously pauses a running timer in localStorage (used on `pagehide`
+ * when the browser/tab is exited).
+ */
+export function pausePersistedTimerOnExit(
+  atMs = Date.now(),
+): PersistedTimer | null {
+  const saved = loadPersistedTimer();
+  if (!saved || saved.state !== "running") return saved;
+  const elapsed = computeElapsed(saved, atMs);
+  const paused: PersistedTimer = {
+    ...saved,
+    state: "paused",
+    accumulatedSec: elapsed,
+    segmentStartedAt: null,
+    lastActiveAt: new Date(atMs).toISOString(),
+    pausedOnExit: true,
+  };
+  savePersistedTimer(paused);
+  return paused;
+}
+
+/**
+ * Updates `lastActiveAt` while a timer is running so a forced exit/crash
+ * can still pause near the last time the browser was alive.
+ */
+export function touchPersistedTimerHeartbeat() {
+  const saved = loadPersistedTimer();
+  if (!saved || saved.state !== "running") return;
+  markTimerSessionActive();
+  savePersistedTimer({
+    ...saved,
+    lastActiveAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Loads the persisted timer and handles the fallback case where the browser
+ * was force-closed/crashed without firing `pagehide`.
+ */
+export function reconcilePersistedTimerOnLoad(): PersistedTimer | null {
+  const saved = loadPersistedTimer();
+  const hadSession = hasActiveTimerSession();
+  markTimerSessionActive();
+
+  if (!saved || saved.state !== "running") return saved;
+
+  if (!hadSession) {
+    const lastActiveMs = saved.lastActiveAt
+      ? new Date(saved.lastActiveAt).getTime()
+      : saved.segmentStartedAt
+        ? new Date(saved.segmentStartedAt).getTime()
+        : null;
+
+    // Only treat as an unclean browser exit if no other tab has heartbeated recently.
+    if (lastActiveMs !== null && Date.now() - lastActiveMs >= HEARTBEAT_STALE_MS) {
+      return pausePersistedTimerOnExit(lastActiveMs);
+    }
+  }
+
+  return saved;
 }
 
 export function formatClock(totalSec: number): string {
