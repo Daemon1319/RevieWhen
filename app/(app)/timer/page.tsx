@@ -97,8 +97,8 @@ export default async function TimerPage({
           Study timer
         </h1>
         <p className="text-base leading-relaxed text-zinc-500 dark:text-zinc-400">
-          Sessions save when you stop. Timer survives refresh. Under 30s is
-          discarded automatically.
+          Sessions save when you stop. Pauses automatically if you exit the
+          browser. Under 30s is discarded automatically.
         </p>
       </header>
       <TimerClient

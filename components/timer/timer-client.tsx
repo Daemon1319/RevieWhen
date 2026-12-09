@@ -10,7 +10,9 @@ import {
   POMODORO_WORK_SEC,
   computeElapsed,
   formatClock,
-  loadPersistedTimer,
+  markTimerSessionActive,
+  pausePersistedTimerOnExit,
+  reconcilePersistedTimerOnLoad,
   savePersistedTimer,
   type PersistedTimer,
   type TimerMode,
@@ -67,6 +69,7 @@ export function TimerClient({
   const accumulatedRef = useRef(0);
   const segmentStartedAtRef = useRef<string | null>(null);
   const sessionStartedAtRef = useRef<string | null>(null);
+  const pausedOnExitRef = useRef(false);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stateRef = useRef(state);
   const modeRef = useRef(mode);
@@ -167,7 +170,11 @@ export function TimerClient({
         subjectId: next.subjectId,
         topicId: next.topicId,
         sessionStartedAt: sessionStartedAtRef.current,
+        lastActiveAt:
+          next.state === "running" ? new Date().toISOString() : null,
+        pausedOnExit: next.state === "paused" ? pausedOnExitRef.current : false,
       };
+      if (next.state === "running") markTimerSessionActive();
       savePersistedTimer(payload);
     },
     [],
@@ -187,6 +194,7 @@ export function TimerClient({
     accumulatedRef.current = 0;
     segmentStartedAtRef.current = null;
     sessionStartedAtRef.current = null;
+    pausedOnExitRef.current = false;
     setElapsed(0);
     setState("idle");
     setPhase("work");
@@ -306,6 +314,7 @@ export function TimerClient({
       accumulatedRef.current = 0;
       segmentStartedAtRef.current = now;
       sessionStartedAtRef.current = now;
+      pausedOnExitRef.current = false;
       setElapsed(0);
       setPhase("work");
       setMode(m);
@@ -329,11 +338,12 @@ export function TimerClient({
     // Defer so this is clearly an async external sync, not a cascading render.
     const id = window.setTimeout(() => {
       if (cancelled) return;
-      const saved = loadPersistedTimer();
+      const saved = reconcilePersistedTimerOnLoad();
       if (saved && saved.state !== "idle") {
         accumulatedRef.current = saved.accumulatedSec;
         segmentStartedAtRef.current = saved.segmentStartedAt;
         sessionStartedAtRef.current = saved.sessionStartedAt;
+        pausedOnExitRef.current = Boolean(saved.pausedOnExit);
         setMode(saved.mode);
         setPhase(saved.phase);
         setSubjectId(saved.subjectId);
@@ -341,7 +351,11 @@ export function TimerClient({
         setState(saved.state);
         setElapsed(computeElapsed(saved));
         if (saved.state === "running") startTickRef.current();
-        setInfo("Restored your previous session.");
+        setInfo(
+          saved.pausedOnExit
+            ? "Timer paused when the browser was closed."
+            : "Restored your previous session.",
+        );
       } else {
         if (initialSubjectId) setSubjectId(initialSubjectId);
         if (initialTopicId) setTopicId(initialTopicId);
@@ -382,8 +396,24 @@ export function TimerClient({
         e.returnValue = "";
       }
     }
+    function onPageHide() {
+      if (stateRef.current !== "running") return;
+      const paused = pausePersistedTimerOnExit();
+      if (!paused) return;
+      clearTick();
+      accumulatedRef.current = paused.accumulatedSec;
+      segmentStartedAtRef.current = null;
+      pausedOnExitRef.current = true;
+      setElapsed(paused.accumulatedSec);
+      setState("paused");
+      setInfo("Timer paused when the browser was closed.");
+    }
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("pagehide", onPageHide);
+    };
   }, []);
 
   useEffect(() => {
@@ -403,12 +433,15 @@ export function TimerClient({
     if (state !== "running") return;
     accumulatedRef.current = getLiveElapsed();
     segmentStartedAtRef.current = null;
+    pausedOnExitRef.current = false;
     setElapsed(accumulatedRef.current);
     setState("paused");
     clearTick();
   }
 
   function onResume() {
+    pausedOnExitRef.current = false;
+    setInfo("");
     segmentStartedAtRef.current = new Date().toISOString();
     setState("running");
     startTick();
